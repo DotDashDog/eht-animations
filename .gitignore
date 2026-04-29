@@ -1,0 +1,25 @@
+__pycache__/
+*.py[cod]
+.Python
+.DS_Store
+
+# Build / install metadata.
+.venv/
+.uv/
+*.egg-info/
+build/
+dist/
+
+# Pipeline artifacts (generated; not source).
+data/
+cache/
+out/
+.ipynb_checkpoints/
+
+# Rendered media. Big and regenerable from the configs.
+*.mp4
+*.mov
+*.png
+*.jpg
+*.jpeg
+

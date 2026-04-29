@@ -1,0 +1,232 @@
+# Example config for `eht-anim run --config config.toml`
+#
+# Philosophy:
+# - Beauty-first volume renders, not scientific fidelity.
+# - Two scalar fields are rendered simultaneously, sharing one warm continuum
+#   colormap. Each channel's `clim` controls *where* it sits in the palette,
+#   so the disk can occupy the mid-tones while the jet occupies the highlights
+#   without any opaque mixing math.
+
+[model]
+# flux: "MAD" or "SANE"
+# spin: "-0.94", "-0.5", "0", "+0.5", "+0.94"  (SANE also has "-0.94_new")
+flux = "MAD"
+spin = "+0.94"
+
+[download]
+# If enabled=true, fetch dumps from the Illinois server into dest_dir.
+# Downloads are sequence-driven: only the dumps needed to cover the
+# `[sequence]` window at the requested cadence are fetched (clipped to
+# the archive's native cadence). Already-present files are skipped, so
+# subsequent runs with the same window are zero-cost.
+#
+# If enabled=false, assume dest_dir already contains `torus.out0.*.h5`.
+enabled = false
+dest_dir = "data/MAD_a+0.94"
+
+workers = 4
+overwrite = false
+
+[resample]
+# Cartesian grid resolution. Bigger is prettier but slower (cubically).
+# Safe laptop preview: 96 or 128
+# Nice quality: 192
+# Heavy: 256+
+n = 128
+
+# Half-width of the Cartesian box in code units (r_g). r_max ~= 30 gives the
+# disk room to breathe with very little material at the box edges.
+r_max = 30.0
+
+# Resample x-slab thickness for memory control.
+block = 8
+
+# On-disk cache for resampled volumes. The Cartesian resample step is the
+# slowest part of the pipeline and produces a deterministic output for a
+# given (dump file, grid spec, field), so we cache it. Repeat runs with
+# the same data + grid spec (e.g. iterating on transfer functions, camera
+# angle, or animation timing) skip resampling entirely.
+#
+# Cache files are tagged with the dump's mtime + size, so re-saved dumps
+# automatically force recompute. To force a full recompute manually,
+# delete the cache directory.
+#
+# Set to "" or omit to disable. Default: "cache/resample".
+cache_dir = "cache/resample"
+
+# -----------------------------------------------------------------------------
+# DISK channel: occupies the mid-tones of the colormap.
+# Lights up wherever density is significant.
+# -----------------------------------------------------------------------------
+[disk]
+# pyharm field key. Common: "rho", "u", "bsq".
+field = "rho"
+
+# Apply log10 before mapping (recommended for fields with huge dynamic range).
+log10 = true
+
+# Negate field before mapping. Use only if "low value = bright" semantics.
+invert = false
+
+# Out-of-bounds fill value, in linear (pre-log10) units. Rarely matters because
+# the resampler clamps theta to the simulation grid.
+fill_value = 0.0
+
+# One shared aesthetic palette for both channels.
+cmap = "inferno"
+
+# Where this channel maps onto the colormap. Disk should sit in the mid-tones.
+# A typical log10(rho) range for these dumps is roughly [-5, 0]. Raising the
+# low end of clim makes the faint outer disk transparent, killing cube-edge
+# bleed.
+clim = [-3.2, -0.2]
+
+# Opacity transfer function (10 control points across `clim`).
+# Lower values = more transparent, higher values = more accumulated brightness.
+opacity = [0.0, 0.0, 0.02, 0.05, 0.10, 0.16, 0.24, 0.34, 0.45, 0.55]
+
+# -----------------------------------------------------------------------------
+# JET channel: occupies the highlight end of the colormap.
+# Lights up wherever the chosen jet field crosses into its high range.
+#
+# Set `enabled = false` to render disk only.
+# -----------------------------------------------------------------------------
+[jet]
+enabled = true
+
+# pyharm field key. Common choices and what makes them "bright" in the jet:
+# - "sigma" (b^2 / rho): high in the magnetically-dominated funnel.
+# - "bsq"  (b^2):        high near the BH and along the funnel walls.
+# - "beta" (Pgas/Pmag):  *low* in the jet, so set `invert = true`.
+field = "sigma"
+log10 = true
+invert = false
+fill_value = 0.0
+
+cmap = "inferno"
+
+# log10(sigma) > 0 marks magnetically-dominated gas; > 1 the funnel core.
+# In MAD a*=+0.94 the funnel is wide, so [0.8, 2.0] gives a clean bicone
+# without the broader corona muddying the disk.
+clim = [0.8, 2.0]
+
+# Steeper opacity ramp so the jet *adds* visible emission at the bright end.
+opacity = [0.0, 0.0, 0.0, 0.04, 0.10, 0.18, 0.28, 0.40, 0.55, 0.70]
+
+[render]
+width = 1280
+height = 720
+background = "black"
+
+# PyVista camera (the scene is centered on the BH).
+azimuth_deg = 50.0
+elevation_deg = 25.0
+zoom = 1.4
+
+# Volume rendering depth scale. Bigger = more transparent through depth
+# (less "opaque cube" look). Tune in concert with the opacity profiles.
+opacity_unit_distance = 11.0
+
+# Shading adds depth cues; ambient/diffuse/specular control the lighting.
+shade = true
+ambient = 0.5
+diffuse = 0.6
+specular = 0.1
+
+[sequence]
+# Time-based animation window. The video covers `duration_M` of simulation
+# time (in code units M = GM/c^3 ≈ 20 s for Sgr A*) starting at `start_M`.
+# Source dumps are picked evenly by index from the dumps that fall in that
+# window, then voxel-interpolated at uniform Δt_M intervals across the span.
+#
+# Pick `duration_M` so the visible motion fits the timescale you care about
+# (orbital period at r ≈ 6 r_g is ~92 M for a non-spinning BH).
+duration_M = 500.0
+
+# Optional. When omitted, defaults to the earliest available dump time.
+# Useful when you want to skip simulation startup or zoom into a specific
+# epoch (e.g. an interesting flare).
+# start_M = 25000.0
+
+# Number of source dumps to load and interpolate between within the window.
+# Effective dump cadence ≈ duration_M / (dumps - 1). Pick this small enough
+# that the cadence stays at or below the dynamical timescale of the inner
+# region you're zooming into, otherwise interpolation between widely
+# separated snapshots looks unphysical (smeared).
+#
+# When [download].enabled = true, missing dumps are fetched automatically
+# at this cadence (clipped to the archive's native cadence, 5 M for the
+# Illinois v3 library). For a tight inner-region zoom request a small
+# duration_M with `dumps ≈ duration_M / 5 + 1` to grab every native dump.
+dumps = 50
+
+# Output frames per source-dump interval. Total frames = (dumps - 1) *
+# frames_per_dump. Higher gives smoother playback but smaller per-frame
+# differences. 4–8 is a good range.
+frames_per_dump = 6
+
+# mp4 frame rate. Wall-clock duration of the video = total_frames / fps,
+# and the playback rate is therefore duration_M * fps / total_frames in M
+# per second of video.
+fps = 24
+
+# Where to write frames + mp4.
+frames_dir = "out/frames_from_config"
+mp4_path = "out/loop_from_config.mp4"
+
+# -----------------------------------------------------------------------------
+# Time-domain interpolation between source dumps.
+# -----------------------------------------------------------------------------
+[interp]
+# "linear" : voxel-by-voxel arithmetic blend (in linear space when log10 is
+#            on for the channel). Cheap and always-on; suffers from feature-
+#            smearing when the dump cadence undersamples the dynamical
+#            timescale (e.g. zooming inside r ~ 5 r_g where a few-r_g clump
+#            rotates ~100° between adjacent 5 M dumps).
+# "warp"   : two-sided semi-Lagrangian advection along the dump's velocity
+#            field (derived from ucon_base via the proper BL->Cartesian
+#            Jacobian). Bright features follow the fluid, removing the
+#            per-segment dimming and the "smeared arc" look near the
+#            horizon. Costs ~4× the per-dump RAM (we keep a (3, n, n, n)
+#            velocity volume per source dump) and a small hit per frame
+#            (~2 trilinear samples × n^3). Recommended for zoomed/slow runs.
+method = "linear"
+
+# Magnitude cap on |v| (in c). The 3-velocity from ucon_base can approach
+# c in essentially-empty polar/funnel cells where the inversion is
+# meaningless; capping keeps the warp displacement physical without
+# affecting the visible disk/jet (which are well below this).
+v_max_c = 0.95
+
+# Switch to plain linear blending inside this radius (in r_g) to avoid
+# horizon-edge flicker. Inside the plunging region (roughly inside the
+# ISCO of a high-spin BH) the velocity field is turbulent and a single
+# 5 M Euler step in `warp` mode can place sources on the wrong side of
+# the BH, producing a per-segment "moves in then jumps out" artifact at
+# the horizon edge. Linear blending is smooth there even if it lacks the
+# orbital advection benefit.
+#
+# Default (omit, or set to a value <= r_horizon): r_horizon + 1 r_g, which
+# is conservative for high spin (a=+0.94 → 2.34 r_g). For Schwarzschild
+# (a=0, ISCO=6) push this out toward 7 r_g; for low prograde spin pick
+# something between. The mask uses a smoothstep taper from r_horizon to
+# this radius.
+# linear_blend_below_rg = 2.5
+
+# -----------------------------------------------------------------------------
+# Performance / parallelism.
+# -----------------------------------------------------------------------------
+[perf]
+# Worker count used for both:
+#   1. Across-dump threaded resampling (one thread per source dump while
+#      computing the Cartesian volume). SciPy's RegularGridInterpolator
+#      and the NumPy ops in the resample chunked loop release the GIL,
+#      so threads give real wall-clock speedup.
+#   2. Intra-call advect inside `WarpHelper`. The (n,n,n) trilinear
+#      sample is partitioned along z and run on a shared pool. SciPy's
+#      `map_coordinates` releases the GIL during the C kernel.
+#
+# The two stages don't overlap (resample completes before any frame
+# rendering begins), so a single worker count covers both. Default is
+# min(8, os.cpu_count()).
+# workers = 4
