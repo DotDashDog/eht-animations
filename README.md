@@ -6,6 +6,8 @@ animations of black-hole accretion flows from `iharm3d`/`KHARMA` HDF5
 dumps via PyVista/VTK, optionally with semi-Lagrangian voxel advection
 along the GRMHD velocity field for smooth playback at fine cadence.
 
+**These visualizations are designed for aesthetic qualities, not scientific usefulness. The rendering doesn't represent anything close to what the real-world system would look like. No emission physics is calculated, no lensing effects are incorporated, and this certainly isn't close to what the EHT would see.**
+
 - Data portal: <https://thz.astro.illinois.edu/v3_grmhd.html>
 - Library paper (Dhruv et al. 2025, ApJS 277, 16):
   <https://ui.adsabs.harvard.edu/abs/2025ApJS..277...16D/abstract>
