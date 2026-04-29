@@ -30,13 +30,24 @@ import numpy as np
 # function starts returning a different convention). Existing cache
 # entries are left on disk but become unreachable; users can prune the
 # cache directory at their leisure.
-CACHE_VERSION = "v1"
+#
+# v2: include resolved absolute path in the hash so identically-named
+# dumps from different models (every v3 archive dump is exactly the
+# same byte size) cannot accidentally serve each other's cached output.
+CACHE_VERSION = "v2"
 
 
 def _stable_key(dump_path: Path, params: Mapping[str, Any]) -> str:
     stat = os.stat(dump_path)
     payload: dict[str, Any] = {
         "version": CACHE_VERSION,
+        # Resolved absolute path is the actual identity of the file;
+        # mtime+size alone are a fingerprint of "did this file change?"
+        # which is necessary but not sufficient (every v3 GRMHD dump in
+        # the public archive is exactly 151,038,200 bytes, so two
+        # different-model dumps with the same downloaded mtime would
+        # otherwise have identical hashes).
+        "path": str(Path(dump_path).resolve()),
         "mtime_ns": int(stat.st_mtime_ns),
         "size": int(stat.st_size),
         # Sort param keys so two semantically-identical dicts hash equally
@@ -48,14 +59,23 @@ def _stable_key(dump_path: Path, params: Mapping[str, Any]) -> str:
 
 
 def cache_path_for(
-    cache_dir: Path, dump_path: Path, params: Mapping[str, Any]
+    cache_dir: Path,
+    dump_path: Path,
+    params: Mapping[str, Any],
+    *,
+    subdir: str | None = None,
 ) -> Path:
     """Return the canonical cache path for the given dump + params.
 
     The basename embeds the dump stem (for human debuggability) plus a
     short content hash (for collision-free coexistence of multiple
-    parameter sets per dump)."""
-    return cache_dir / f"{dump_path.stem}_{_stable_key(dump_path, params)}.npy"
+    parameter sets per dump). Pass ``subdir`` to group cache entries
+    into a per-model subdirectory (e.g. ``"MAD_+0.94"``) — useful for
+    visual inspection and for selectively clearing one model's entries
+    without nuking the whole cache.
+    """
+    base = cache_dir / subdir if subdir else cache_dir
+    return base / f"{dump_path.stem}_{_stable_key(dump_path, params)}.npy"
 
 
 def load_or_compute(
@@ -63,6 +83,8 @@ def load_or_compute(
     dump_path: Path,
     params: Mapping[str, Any],
     compute: Callable[[], np.ndarray],
+    *,
+    subdir: str | None = None,
 ) -> tuple[np.ndarray, bool]:
     """Return ``(volume, was_cached)``.
 
@@ -71,11 +93,14 @@ def load_or_compute(
     miss (or load failure), we recompute, write atomically (tmp + rename)
     so a SIGINT mid-write can't leave a half-written .npy that would
     confuse a future run, and return the freshly-computed volume.
+
+    ``subdir`` (when set) places the cache file under
+    ``cache_dir / subdir`` instead of directly under ``cache_dir``.
     """
     if cache_dir is None:
         return compute(), False
 
-    path = cache_path_for(cache_dir, dump_path, params)
+    path = cache_path_for(cache_dir, dump_path, params, subdir=subdir)
     if path.exists():
         try:
             return np.load(path), True
@@ -88,7 +113,9 @@ def load_or_compute(
                 pass
 
     vol = compute()
-    cache_dir.mkdir(parents=True, exist_ok=True)
+    # Create the actual parent directory of the cache file. With a
+    # ``subdir`` set, this is a level deeper than ``cache_dir`` itself.
+    path.parent.mkdir(parents=True, exist_ok=True)
     # Use a tmp path that already ends in ``.npy`` because ``np.save`` will
     # otherwise auto-append the extension and the subsequent ``os.replace``
     # would look for the wrong filename. atomic write = save then rename.
@@ -96,10 +123,14 @@ def load_or_compute(
     try:
         np.save(tmp, vol, allow_pickle=False)
         os.replace(tmp, path)
-    except OSError:
-        # If we can't write (read-only fs, no space, etc.) just skip the
-        # cache silently — the caller still gets the freshly-computed
-        # volume. We don't want a flaky disk to break the pipeline.
+    except OSError as e:
+        # Don't raise: a flaky disk shouldn't break the rest of the run
+        # since the caller already has the freshly-computed volume in
+        # hand. But surface the failure so it isn't invisible — silently
+        # skipping every write previously hid a real bug (subdir not
+        # created), turning the cache into a no-op without warning.
+        import sys
+        print(f"[cache] warning: write to {path} failed: {e}", file=sys.stderr)
         try:
             tmp.unlink()
         except OSError:

@@ -48,7 +48,7 @@ from .resample import (
     resample_spherical_to_cartesian,
     resample_vector_spherical_to_cartesian,
 )
-from .run_config import ChannelConfig, RunConfig, load_run_config
+from .run_config import ChannelConfig, ModelConfig, RunConfig, load_run_config
 from .transfer import TransferPreset
 
 
@@ -115,8 +115,21 @@ def render_single(
     console.print(f"[green]Wrote[/green] {out}")
 
 
+def _model_cache_key(model: ModelConfig) -> str:
+    """Filesystem-safe model identifier used both as a cache subdirectory
+    name and as a hash-key entry. Keeping the raw spin string (with its
+    sign) means the layout matches the data dirs the user already
+    knows: e.g. ``MAD_+0.94`` next to ``data/MAD_a+0.94/``."""
+    return f"{model.flux}_{model.spin}"
+
+
 def _resample_channel(
-    d, ch: ChannelConfig, grid: CartGridSpec, *, cache_dir: Path | None
+    d,
+    ch: ChannelConfig,
+    grid: CartGridSpec,
+    *,
+    cache_dir: Path | None,
+    model: ModelConfig,
 ) -> tuple[np.ndarray, bool]:
     """Resample a scalar channel to the Cartesian grid in **linear space**.
 
@@ -129,7 +142,13 @@ def _resample_channel(
     simple mass-weighted average rather than a geometric mean.
 
     Returns ``(volume, was_cached)`` so the caller can report cache hits.
+
+    The model (flux + spin) is folded into both the cache subdirectory
+    and the cache hash key so MAD/SANE volumes can never accidentally
+    serve each other's data — every v3 archive dump is exactly the same
+    byte size, so mtime/size alone are not enough to discriminate.
     """
+    model_key = _model_cache_key(model)
     params = {
         "kind": "scalar",
         "field": ch.field,
@@ -137,6 +156,7 @@ def _resample_channel(
         "r_max": float(grid.r_max),
         "block": int(grid.block),
         "fill_value": float(ch.fill_value),
+        "model": model_key,
     }
 
     def compute() -> np.ndarray:
@@ -144,27 +164,35 @@ def _resample_channel(
             d, ch.field, grid, log10=False, fill_value=ch.fill_value,
         )
 
-    return load_or_compute(cache_dir, d.path, params, compute)
+    return load_or_compute(cache_dir, d.path, params, compute, subdir=model_key)
 
 
 def _resample_velocity(
-    d, grid: CartGridSpec, v_max_c: float, *, cache_dir: Path | None
+    d,
+    grid: CartGridSpec,
+    v_max_c: float,
+    *,
+    cache_dir: Path | None,
+    model: ModelConfig,
 ) -> tuple[np.ndarray, bool]:
     """Resample the Cartesian 3-velocity field to the same grid as the
-    scalar channels. Cached the same way."""
+    scalar channels. Cached the same way (per-model subdir + model in
+    the hash key)."""
+    model_key = _model_cache_key(model)
     params = {
         "kind": "velocity_3vec",
         "n": int(grid.n),
         "r_max": float(grid.r_max),
         "block": int(grid.block),
         "v_max_c": float(v_max_c),
+        "model": model_key,
     }
 
     def compute() -> np.ndarray:
         ucart = get_cartesian_3velocity(d, v_max_c=v_max_c)
         return resample_vector_spherical_to_cartesian(d, ucart, grid)
 
-    return load_or_compute(cache_dir, d.path, params, compute)
+    return load_or_compute(cache_dir, d.path, params, compute, subdir=model_key)
 
 
 def _to_render_space(vol_lin: np.ndarray, ch: ChannelConfig) -> np.ndarray:
@@ -667,9 +695,11 @@ def run(
         console.print(f"Interp: [bold]linear[/bold] (voxel arithmetic blend).")
 
     if cache_dir is not None:
+        model_key = _model_cache_key(cfg.model)
         console.print(
-            f"Resample cache: [bold]{cache_dir}[/bold] "
-            "(delete the directory to force recompute)."
+            f"Resample cache: [bold]{cache_dir}/{model_key}[/bold] "
+            f"(delete the model subdir to force recompute for this model only, "
+            f"or {cache_dir} for all)."
         )
     n_workers = max(1, int(cfg.perf.workers))
     if n_workers > 1:
@@ -689,18 +719,22 @@ def run(
         d = open_dump(p)
         hits = 0
         total = 0
-        rho, hit = _resample_channel(d, cfg.disk, grid, cache_dir=cache_dir)
+        rho, hit = _resample_channel(
+            d, cfg.disk, grid, cache_dir=cache_dir, model=cfg.model
+        )
         hits += int(hit)
         total += 1
         jet_v: np.ndarray | None = None
         if cfg.jet is not None:
-            jet_v, hit = _resample_channel(d, cfg.jet, grid, cache_dir=cache_dir)
+            jet_v, hit = _resample_channel(
+                d, cfg.jet, grid, cache_dir=cache_dir, model=cfg.model
+            )
             hits += int(hit)
             total += 1
         vel_v: np.ndarray | None = None
         if use_warp:
             vel_v, hit = _resample_velocity(
-                d, grid, cfg.interp.v_max_c, cache_dir=cache_dir
+                d, grid, cfg.interp.v_max_c, cache_dir=cache_dir, model=cfg.model
             )
             hits += int(hit)
             total += 1
