@@ -27,11 +27,6 @@ def get_field(d: Dump, key: str) -> np.ndarray:
     return np.asarray(arr)
 
 
-def get_dump_time(d: Dump) -> float:
-    """Return the simulation time (in M) of this dump."""
-    return float(d.fd["t"])
-
-
 def read_dump_time(path: Path) -> float:
     """Read just the simulation time (in M) from an iharm3d dump file.
 

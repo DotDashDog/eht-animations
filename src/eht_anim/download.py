@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import concurrent.futures
 import json
-import math
 import os
 from dataclasses import dataclass
 from pathlib import Path
@@ -10,13 +9,10 @@ from typing import Iterable
 from urllib.parse import urlencode
 
 import requests
-from rich.console import Console
-from tqdm import tqdm
+from rich.progress import BarColumn, MofNCompleteColumn, Progress, TextColumn, TimeRemainingColumn
 
 from .config import FETCH_FILES_ENDPOINT, ModelSpec, ensure_dir
 
-
-console = Console()
 
 
 @dataclass(frozen=True)
@@ -77,13 +73,8 @@ def infer_idx_time_anchor(
     return IdxTimeAnchor(idx0=i1, t0=float(t1), cadence_per_idx=float(cadence))
 
 
-def _normalize_spin_for_query(spin: str) -> str:
-    # The portal expects + to be urlencoded; we let urlencode handle it.
-    return spin
-
-
 def list_remote_files(model: ModelSpec) -> list[RemoteFile]:
-    params = {"flux": model.flux, "spin": _normalize_spin_for_query(model.spin)}
+    params = {"flux": model.flux, "spin": model.spin}  # urlencode handles the "+"
     url = f"{FETCH_FILES_ENDPOINT}?{urlencode(params)}"
     r = requests.get(url, timeout=60)
     r.raise_for_status()
@@ -150,10 +141,20 @@ def download_files(
         return []
 
     results: list[Path] = []
-    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as ex:
+    columns = (
+        TextColumn("[progress.description]{task.description}"),
+        BarColumn(),
+        MofNCompleteColumn(),
+        TimeRemainingColumn(),
+    )
+    with Progress(*columns) as progress, concurrent.futures.ThreadPoolExecutor(
+        max_workers=max_workers
+    ) as ex:
+        task = progress.add_task("Downloading", total=len(todo))
         futures = [ex.submit(_download_one, rf, dest) for rf, dest in todo]
-        for fut in tqdm(concurrent.futures.as_completed(futures), total=len(futures), desc="Downloading"):
+        for fut in concurrent.futures.as_completed(futures):
             results.append(fut.result())
+            progress.advance(task)
     return results
 
 

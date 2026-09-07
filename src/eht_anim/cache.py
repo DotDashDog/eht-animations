@@ -9,7 +9,7 @@ matters as soon as you iterate on transfer functions, camera, or
 animation timing without changing the underlying data.
 
 Cache invalidation is structural: the key is a hash of
-(dump file mtime + size, plus the named compute parameters), so any
+(dump file name + mtime + size, plus the named compute parameters), so any
 re-saved dump or any changed parameter automatically forces recompute.
 A bumped ``CACHE_VERSION`` invalidates the entire cache (use this if
 the on-disk semantics of a cached array change).
@@ -31,9 +31,11 @@ import numpy as np
 # entries are left on disk but become unreachable; users can prune the
 # cache directory at their leisure.
 #
-# v2: include resolved absolute path in the hash so identically-named
-# dumps from different models (every v3 archive dump is exactly the
-# same byte size) cannot accidentally serve each other's cached output.
+# v2: added the absolute path to the hash so identically-named dumps from
+# different models (every v3 archive dump is exactly the same byte size)
+# could not serve each other's cached output. Superseded: callers now put
+# the model in ``params`` and in the subdirectory, and the path is gone
+# from the key again so moving or renaming ``data/`` keeps the cache valid.
 #
 # v3: the resampler now honours the radius-dependent FMKS θ grid (it used
 # to take the θ axis from the innermost shell only), so every cached
@@ -45,13 +47,11 @@ def _stable_key(dump_path: Path, params: Mapping[str, Any]) -> str:
     stat = os.stat(dump_path)
     payload: dict[str, Any] = {
         "version": CACHE_VERSION,
-        # Resolved absolute path is the actual identity of the file;
-        # mtime+size alone are a fingerprint of "did this file change?"
-        # which is necessary but not sufficient (every v3 GRMHD dump in
-        # the public archive is exactly 151,038,200 bytes, so two
-        # different-model dumps with the same downloaded mtime would
-        # otherwise have identical hashes).
-        "path": str(Path(dump_path).resolve()),
+        # mtime+size fingerprint "did this file change?". They do not
+        # identify the *model* (every v3 GRMHD dump in the public archive
+        # is exactly 151,038,200 bytes), so callers must put the model in
+        # ``params``; see ``eht_anim.pipeline.resample_channel``.
+        "name": dump_path.name,
         "mtime_ns": int(stat.st_mtime_ns),
         "size": int(stat.st_size),
         # Sort param keys so two semantically-identical dicts hash equally

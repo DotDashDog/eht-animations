@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Sequence
@@ -302,8 +303,7 @@ def load_run_config(path: Path) -> RunConfig:
     )
 
     perf_raw = raw.get("perf", {})
-    import os as _os
-    default_workers = min(8, _os.cpu_count() or 1)
+    default_workers = min(8, os.cpu_count() or 1)
     workers = int(perf_raw.get("workers", default_workers))
     if workers < 1:
         raise ValueError("perf.workers must be >= 1")

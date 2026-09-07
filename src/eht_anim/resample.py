@@ -25,7 +25,6 @@ from __future__ import annotations
 import hashlib
 import threading
 from dataclasses import dataclass
-from pathlib import Path
 
 import numpy as np
 from scipy.ndimage import map_coordinates
@@ -241,9 +240,3 @@ def resample_vector_spherical_to_cartesian(
         [sample_native_field(components[c], coords, fill_value=fill_value) for c in range(3)],
         axis=0,
     )
-
-
-def cache_volume_npz(path: Path, vol: np.ndarray, spec: CartGridSpec) -> Path:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    np.savez_compressed(path, volume=vol.astype(np.float16), n=spec.n, r_max=spec.r_max)
-    return path
