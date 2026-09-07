@@ -34,7 +34,11 @@ import numpy as np
 # v2: include resolved absolute path in the hash so identically-named
 # dumps from different models (every v3 archive dump is exactly the
 # same byte size) cannot accidentally serve each other's cached output.
-CACHE_VERSION = "v2"
+#
+# v3: the resampler now honours the radius-dependent FMKS θ grid (it used
+# to take the θ axis from the innermost shell only), so every cached
+# volume computed under v2 is geometrically wrong and must be recomputed.
+CACHE_VERSION = "v3"
 
 
 def _stable_key(dump_path: Path, params: Mapping[str, Any]) -> str:
