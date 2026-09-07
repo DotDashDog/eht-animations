@@ -51,6 +51,9 @@ specular = 0.1
 # from being smeared at intermediate alpha.
 method = "warp"
 v_max_c = 0.95
+# Cubic sampling: trilinear (order 1) blurs the in-between frames but not
+# the dump frames, which at 10 frames per dump pulses at the dump cadence.
+order = 3
 
 [sequence]
 # Inner-region zoom. The v3 archive's native cadence is 5 M between dumps,

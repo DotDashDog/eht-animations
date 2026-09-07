@@ -12,7 +12,18 @@ Two methods, both operating on linear-space (mass-density-like) volumes:
   velocity field of each bracketing dump (see :class:`WarpHelper`), so
   bright features follow the fluid through the intermediate frames.
   Costs a ``(3, n, n, n)`` velocity volume per source dump and a few
-  trilinear samples per frame.
+  volume samples per frame.
+
+Sampling order matters for the look of a sequence. Trilinear sampling
+(``order = 1``) is a low-pass filter, and the warp only samples the
+in-between frames: the frames that land on a dump are the raw volume.
+With several frames per dump that alternates one sharp frame with a run
+of slightly blurred ones, a brightness pulse at the dump cadence, and
+thin bright filaments visibly "swell" between dumps. Cubic B-spline
+sampling (``order = 3``, volumes prefiltered once per dump) has an
+essentially flat response at the scales that matter, so every frame
+matches the dump sharpness. It costs about 6x the trilinear sampling
+time.
 """
 
 from __future__ import annotations
@@ -21,7 +32,9 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Sequence
 
 import numpy as np
-from scipy.ndimage import map_coordinates
+from scipy.ndimage import map_coordinates, spline_filter
+
+SAMPLE_ORDERS = (1, 3)
 
 
 def kerr_horizon_radius(spin: float) -> float:
@@ -93,6 +106,11 @@ class WarpHelper:
     ``n_workers`` controls intra-call parallelism in :meth:`sample`. The
     SciPy ``map_coordinates`` C kernel releases the GIL, so threading it
     across x-slabs gives real speedup up to a few cores.
+
+    ``order`` is the spline order of :meth:`sample`: 1 (trilinear) or 3
+    (cubic B-spline). Cubic sampling expects volumes that went through
+    :meth:`prefilter` once; sampling a raw volume at order 3 would blur
+    it instead. See the module docstring for why order 3 exists.
     """
 
     def __init__(
@@ -103,12 +121,16 @@ class WarpHelper:
         r_horizon: float | None = None,
         linear_below_rg: float | None = None,
         n_workers: int = 1,
+        order: int = 1,
     ) -> None:
         self.n = int(n)
         self.r_max = float(r_max)
         self.phys_per_voxel = 2.0 * self.r_max / max(1, self.n - 1)
         self._n_workers = max(1, int(n_workers))
         self._pool: ThreadPoolExecutor | None = None
+        if int(order) not in SAMPLE_ORDERS:
+            raise ValueError(f"order must be one of {SAMPLE_ORDERS} (got {order})")
+        self.order = int(order)
 
         # Physical voxel-center coordinates, shape (n, n, n) each.
         idx = np.arange(self.n, dtype=np.float32)
@@ -207,23 +229,43 @@ class WarpHelper:
             ]
         )
 
-    def sample(self, vol: np.ndarray, coords: np.ndarray) -> np.ndarray:
-        """Trilinearly sample ``vol`` at ``coords`` (from
-        :meth:`source_coords`), clamping to the box edge. With
-        ``n_workers > 1`` the work is split into contiguous x-slabs on a
-        shared thread pool; every voxel is computed independently, so the
-        result does not depend on the split.
+    @property
+    def needs_prefilter(self) -> bool:
+        """True when :meth:`sample` expects :meth:`prefilter` output."""
+        return self.order > 1
+
+    def prefilter(self, vol: np.ndarray) -> np.ndarray:
+        """B-spline coefficients of ``vol`` for :meth:`sample` at
+        ``order > 1``; ``vol`` itself (no copy) at order 1. Do this once
+        per source volume, not per frame: it is a separable recursive
+        filter over the whole cube (a few hundred ms at n = 200), and the
+        result is reused by every frame that samples the dump.
         """
+        if not self.needs_prefilter:
+            return vol
+        return spline_filter(vol, order=self.order, output=np.float32, mode="nearest")
+
+    def sample(self, vol: np.ndarray, coords: np.ndarray) -> np.ndarray:
+        """Sample ``vol`` at ``coords`` (from :meth:`source_coords`) at
+        the helper's spline order, clamping to the box edge. At order 3
+        ``vol`` must be :meth:`prefilter` output. With ``n_workers > 1``
+        the work is split into contiguous x-slabs on a shared thread
+        pool; every voxel is computed independently, so the result does
+        not depend on the split.
+        """
+        order = self.order
         pool = self._get_pool()
         if pool is None:
-            return map_coordinates(vol, coords, order=1, mode="nearest")
+            return map_coordinates(vol, coords, order=order, mode="nearest", prefilter=False)
 
         bounds = np.linspace(0, self.n, self._n_workers + 1).astype(int)
         out = np.empty(coords.shape[1:], dtype=vol.dtype)
 
         def _do_slab(x0: int, x1: int) -> None:
             if x1 > x0:
-                out[x0:x1] = map_coordinates(vol, coords[:, x0:x1], order=1, mode="nearest")
+                out[x0:x1] = map_coordinates(
+                    vol, coords[:, x0:x1], order=order, mode="nearest", prefilter=False
+                )
 
         futures = [
             pool.submit(_do_slab, int(x0), int(x1))
@@ -234,11 +276,16 @@ class WarpHelper:
         return out
 
     def advect(self, vol: np.ndarray, vel: np.ndarray, signed_dt: float) -> np.ndarray:
-        """One-step semi-Lagrangian advection of ``vol`` by ``signed_dt``
-        (in M) under ``vel``. ``signed_dt = 0`` returns ``vol`` unchanged."""
+        """One-step semi-Lagrangian advection of the raw volume ``vol`` by
+        ``signed_dt`` (in M) under ``vel``. ``signed_dt = 0`` returns
+        ``vol`` unchanged. Prefilters internally when needed, so prefer
+        :func:`warp_blend_many` with cached coefficients in a frame loop."""
         if signed_dt == 0.0:
             return vol
-        return self.sample(vol, self.source_coords(vel, signed_dt))
+        out = self.sample(self.prefilter(vol), self.source_coords(vel, signed_dt))
+        if self.needs_prefilter:
+            np.maximum(out, 0.0, out=out)
+        return out
 
     def apply_horizon_mask(
         self, blended_warp: np.ndarray, a: np.ndarray, b: np.ndarray, alpha: float
@@ -268,6 +315,7 @@ def warp_blend_many(
     dt: float,
     *,
     helper: WarpHelper,
+    pre_pairs: Sequence[tuple[np.ndarray, np.ndarray]] | None = None,
 ) -> list[np.ndarray]:
     """Two-sided semi-Lagrangian interpolation for several channels at once.
 
@@ -286,6 +334,14 @@ def warp_blend_many(
     If the helper carries a horizon mask, the warp is convex-combined
     with the plain linear blend inside it (see
     :meth:`WarpHelper.apply_horizon_mask`).
+
+    When the helper samples at order 3, ``pre_pairs`` supplies the
+    :meth:`WarpHelper.prefilter` output of each pair (the raw pairs are
+    still used for the endpoints and the horizon-mask linear blend).
+    Without it the coefficients are computed here, once per call, which
+    is correct but wasteful across the frames of a segment. Cubic
+    samples can undershoot at sharp edges, so the warp is clipped at
+    zero (the volumes are densities).
     """
     if alpha <= 0.0:
         return [a for a, _ in pairs]
@@ -297,11 +353,18 @@ def warp_blend_many(
     coords_fwd = helper.source_coords(va, dt_fwd) if dt_fwd != 0.0 else None
     coords_bwd = helper.source_coords(vb, dt_bwd) if dt_bwd != 0.0 else None
 
+    if pre_pairs is None or not helper.needs_prefilter:
+        pre_pairs = [(helper.prefilter(a), helper.prefilter(b)) for a, b in pairs]
+    if len(pre_pairs) != len(pairs):
+        raise ValueError("pre_pairs must match pairs one-to-one")
+
     out: list[np.ndarray] = []
-    for a, b in pairs:
-        a_fwd = a if coords_fwd is None else helper.sample(a, coords_fwd)
-        b_bwd = b if coords_bwd is None else helper.sample(b, coords_bwd)
+    for (a, b), (a_pre, b_pre) in zip(pairs, pre_pairs, strict=True):
+        a_fwd = a if coords_fwd is None else helper.sample(a_pre, coords_fwd)
+        b_bwd = b if coords_bwd is None else helper.sample(b_pre, coords_bwd)
         blended_warp = (1.0 - alpha) * a_fwd + alpha * b_bwd
+        if helper.needs_prefilter:
+            np.maximum(blended_warp, 0.0, out=blended_warp)
         out.append(helper.apply_horizon_mask(blended_warp, a, b, alpha))
     return out
 

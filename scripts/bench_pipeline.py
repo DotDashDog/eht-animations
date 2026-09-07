@@ -141,6 +141,24 @@ def main() -> None:
     _print("Warp blend, 2 channels shared coords", two, n=n_iter)
     print(f"  -> per extra channel: {(two - par_warp) * 1000 / n_iter:.0f} ms")
 
+    # --- Cubic sampling (order 3): prefilter once per dump, then sample ---
+    helper_cubic = WarpHelper(
+        grid.n, grid.r_max, r_horizon=1.34, linear_below_rg=2.34, n_workers=4, order=3
+    )
+    t0 = time.perf_counter()
+    a_pre, b_pre = helper_cubic.prefilter(a), helper_cubic.prefilter(b)
+    _print("Cubic prefilter, 2 volumes (once per dump)", time.perf_counter() - t0)
+    warp_blend_many([(a, b)], va, vb, 0.5, 5.0, helper=helper_cubic, pre_pairs=[(a_pre, b_pre)])
+    t0 = time.perf_counter()
+    for _ in range(n_iter):
+        _ = warp_blend_many(
+            [(a, b)], va, vb, 0.5, 5.0, helper=helper_cubic, pre_pairs=[(a_pre, b_pre)]
+        )
+    cubic = time.perf_counter() - t0
+    _print("Warp blend, 1 channel, cubic (4 workers)", cubic, n=n_iter)
+    print(f"  -> cubic vs trilinear: {cubic / par_warp:.2f}x")
+    helper_cubic.close()
+
     helper_serial.close()
     helper_par.close()
 

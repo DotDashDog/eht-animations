@@ -200,9 +200,20 @@ mp4_path = "out/loop_from_config.mp4"
 #            per-segment dimming and the "smeared arc" look near the
 #            horizon. Adds a (3, n, n, n) velocity volume per source
 #            dump (~4x the per-dump footprint; only two dumps are resident
-#            at a time when the resample cache is on) and a few trilinear
+#            at a time when the resample cache is on) and a few volume
 #            samples per frame. Recommended for zoomed/slow runs.
 method = "linear"
+
+# Volume-sampling order for the warp: 1 = trilinear, 3 = cubic B-spline.
+# Trilinear sampling is a mild low-pass filter, and only the in-between
+# frames go through it: frames that land on a dump are the raw volume.
+# With several frames per dump that alternates one sharp frame with a
+# run of slightly soft ones, seen as a brightness pulse and a "swell" of
+# thin filaments at the dump cadence. Order 3 samples without that blur
+# (in-between frames match the dumps) at ~6x the sampling cost per frame
+# plus a one-off prefilter per dump. Recommended whenever frames_per_dump
+# is large enough for the pulse to show.
+order = 1
 
 # Magnitude cap on |v| (in c). The 3-velocity from ucon_base can approach
 # c in essentially-empty polar/funnel cells where the inversion is

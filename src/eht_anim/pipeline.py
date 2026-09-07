@@ -21,7 +21,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Callable, Sequence
 
@@ -194,6 +194,18 @@ class DumpVolumes:
     disk: np.ndarray
     jet: np.ndarray | None
     vel: np.ndarray | None
+    # Spline coefficients of ``disk`` / ``jet`` for cubic warp sampling
+    # (see :meth:`WarpHelper.prefilter`); None when sampling trilinearly.
+    disk_pre: np.ndarray | None = None
+    jet_pre: np.ndarray | None = None
+
+    @property
+    def scalar_pairs(self) -> list[tuple[np.ndarray, np.ndarray | None]]:
+        """``(raw, prefiltered)`` per scalar channel, disk first."""
+        pairs: list[tuple[np.ndarray, np.ndarray | None]] = [(self.disk, self.disk_pre)]
+        if self.jet is not None:
+            pairs.append((self.jet, self.jet_pre))
+        return pairs
 
 
 class VolumeStore:
@@ -207,6 +219,13 @@ class VolumeStore:
     cache miss at that point (say a failed write earlier) simply
     recomputes. Without a cache directory there is nowhere else to keep
     the volumes, so :meth:`prewarm` holds all of them in memory.
+
+    ``prefilter`` (typically :meth:`WarpHelper.prefilter` at order 3) is
+    applied to each scalar volume once, the first time :meth:`get` hands
+    the dump to the frame loop, and the result travels with the dump in
+    the LRU so every frame of a segment reuses it. It is deliberately not
+    part of :meth:`prewarm`: with a cache directory the prewarm results
+    are discarded, and the coefficients are not worth caching on disk.
     """
 
     def __init__(
@@ -221,6 +240,7 @@ class VolumeStore:
         v_max_c: float,
         with_velocity: bool,
         keep: int = 2,
+        prefilter: Callable[[np.ndarray], np.ndarray] | None = None,
     ) -> None:
         self._paths = list(paths)
         self._disk = disk
@@ -231,10 +251,24 @@ class VolumeStore:
         self._v_max_c = v_max_c
         self._with_velocity = with_velocity
         self._keep = max(1, int(keep))
+        self._prefilter = prefilter
         self._lru: OrderedDict[int, DumpVolumes] = OrderedDict()
 
     def volumes_per_dump(self) -> int:
-        return 1 + (1 if self._jet is not None else 0) + (3 if self._with_velocity else 0)
+        """Number of ``(n, n, n)`` float32 volumes held per resident dump."""
+        scalars = 1 + (1 if self._jet is not None else 0)
+        if self._prefilter is not None:
+            scalars *= 2
+        return scalars + (3 if self._with_velocity else 0)
+
+    def _with_prefiltered(self, vols: DumpVolumes) -> DumpVolumes:
+        if self._prefilter is None or vols.disk_pre is not None:
+            return vols
+        return replace(
+            vols,
+            disk_pre=self._prefilter(vols.disk),
+            jet_pre=None if vols.jet is None else self._prefilter(vols.jet),
+        )
 
     def _compute(self, i: int) -> tuple[DumpVolumes, int, int]:
         """Resample (or load) dump ``i``. Returns the volumes plus cache
@@ -298,7 +332,10 @@ class VolumeStore:
                     self._lru.popitem(last=False)
         else:
             self._lru.move_to_end(i)
-        return vols
+        prepared = self._with_prefiltered(vols)
+        if prepared is not vols:
+            self._lru[i] = prepared
+        return prepared
 
 
 # ---------------------------------------------------------------------------
@@ -562,6 +599,31 @@ def run_pipeline(cfg: RunConfig, *, console: Console | None = None) -> Path:
             "a single source dump; falling back to no interpolation."
         )
 
+    n_workers = max(1, int(cfg.perf.workers))
+
+    # -- warp helper ---------------------------------------------------
+    # Built before the store because the store prefilters volumes for it
+    # at order 3. The console summary follows below.
+    warp_helper: WarpHelper | None = None
+    r_horizon = r_safe = 0.0
+    if use_warp:
+        r_horizon = kerr_horizon_radius(parse_spin_string(cfg.model.spin))
+        # Default safe radius = horizon + 1 r_g. Conservative for high spin
+        # (a=+0.94 -> 2.34); Schwarzschild or low-prograde flows may want
+        # this pushed out to ~ISCO + buffer. A value <= r_horizon disables
+        # the mask entirely (raw warp everywhere).
+        r_safe = (
+            r_horizon + 1.0
+            if cfg.interp.linear_blend_below_rg is None
+            else float(cfg.interp.linear_blend_below_rg)
+        )
+        mask_kw = (
+            dict(r_horizon=r_horizon, linear_below_rg=r_safe) if r_safe > r_horizon else {}
+        )
+        warp_helper = WarpHelper(
+            grid.n, grid.r_max, n_workers=n_workers, order=cfg.interp.order, **mask_kw
+        )
+
     store = VolumeStore(
         picked_paths,
         disk=cfg.disk,
@@ -571,13 +633,30 @@ def run_pipeline(cfg: RunConfig, *, console: Console | None = None) -> Path:
         model=cfg.model,
         v_max_c=cfg.interp.v_max_c,
         with_velocity=use_warp,
+        prefilter=(
+            warp_helper.prefilter
+            if warp_helper is not None and warp_helper.needs_prefilter
+            else None
+        ),
     )
     gb_per_dump = grid.n**3 * 4 * store.volumes_per_dump() / 1024**3
     resident = 2 if cache_dir is not None else n_src
-    if use_warp:
+    if warp_helper is not None:
+        sampling = "cubic B-spline" if warp_helper.needs_prefilter else "trilinear"
         console.print(
-            f"Interp: [bold]warp[/bold] (semi-Lagrangian, v_max = {cfg.interp.v_max_c:.2f} c)."
+            f"Interp: [bold]warp[/bold] (semi-Lagrangian, {sampling} sampling, "
+            f"v_max = {cfg.interp.v_max_c:.2f} c)."
         )
+        if r_safe > r_horizon:
+            console.print(
+                f"  Horizon mask: linear blend for r < {r_horizon:.2f} r_g "
+                f"(event horizon), smooth taper to full warp by {r_safe:.2f} r_g."
+            )
+        else:
+            console.print(
+                f"  Horizon mask: [yellow]disabled[/yellow] "
+                f"(linear_blend_below_rg = {r_safe:.2f} <= r_horizon = {r_horizon:.2f})."
+            )
     else:
         console.print("Interp: [bold]linear[/bold] (voxel arithmetic blend).")
     console.print(
@@ -594,7 +673,6 @@ def run_pipeline(cfg: RunConfig, *, console: Console | None = None) -> Path:
         console.print(
             "[yellow]Note:[/yellow] resample cache disabled; every source dump stays in RAM."
         )
-    n_workers = max(1, int(cfg.perf.workers))
     if n_workers > 1:
         console.print(f"Workers: [bold]{n_workers}[/bold] (resample pool and warp sampling).")
 
@@ -610,45 +688,23 @@ def run_pipeline(cfg: RunConfig, *, console: Console | None = None) -> Path:
             f"({cache_total - cache_hits} freshly computed)."
         )
 
-    # -- warp helper ---------------------------------------------------
-    warp_helper: WarpHelper | None = None
-    if use_warp:
-        r_horizon = kerr_horizon_radius(parse_spin_string(cfg.model.spin))
-        # Default safe radius = horizon + 1 r_g. Conservative for high spin
-        # (a=+0.94 -> 2.34); Schwarzschild or low-prograde flows may want
-        # this pushed out to ~ISCO + buffer. A value <= r_horizon disables
-        # the mask entirely (raw warp everywhere).
-        r_safe = (
-            r_horizon + 1.0
-            if cfg.interp.linear_blend_below_rg is None
-            else float(cfg.interp.linear_blend_below_rg)
-        )
-        if r_safe > r_horizon:
-            warp_helper = WarpHelper(
-                grid.n, grid.r_max, r_horizon=r_horizon, linear_below_rg=r_safe, n_workers=n_workers
-            )
-            console.print(
-                f"  Horizon mask: linear blend for r < {r_horizon:.2f} r_g "
-                f"(event horizon), smooth taper to full warp by {r_safe:.2f} r_g."
-            )
-        else:
-            warp_helper = WarpHelper(grid.n, grid.r_max, n_workers=n_workers)
-            console.print(
-                f"  Horizon mask: [yellow]disabled[/yellow] "
-                f"(linear_blend_below_rg = {r_safe:.2f} <= r_horizon = {r_horizon:.2f})."
-            )
-
     # -- frames --------------------------------------------------------
     def build_frame(k: int) -> list[Channel]:
         i, j, alpha = schedule.position(k)
         vi = store.get(i)
         vj = store.get(j)
-        pairs = [(vi.disk, vj.disk)]
-        if cfg.jet is not None:
-            pairs.append((vi.jet, vj.jet))  # type: ignore[arg-type]
+        pairs = [(a, b) for (a, _), (b, _) in zip(vi.scalar_pairs, vj.scalar_pairs, strict=True)]
         if warp_helper is not None and j != i:
             seg_dt = float(times_arr[j] - times_arr[i])
-            blended = warp_blend_many(pairs, vi.vel, vj.vel, alpha, seg_dt, helper=warp_helper)  # type: ignore[arg-type]
+            pre_pairs = None
+            if warp_helper.needs_prefilter:
+                pre_pairs = [
+                    (a, b)  # type: ignore[misc]
+                    for (_, a), (_, b) in zip(vi.scalar_pairs, vj.scalar_pairs, strict=True)
+                ]
+            blended = warp_blend_many(
+                pairs, vi.vel, vj.vel, alpha, seg_dt, helper=warp_helper, pre_pairs=pre_pairs  # type: ignore[arg-type]
+            )
         else:
             blended = [linear_blend(a, b, alpha) for a, b in pairs]
         return [

@@ -109,11 +109,19 @@ class InterpConfig:
     the horizon edge. ``None`` (default) auto-selects ``r_horizon + 1.0``
     in r_g, which is conservative for high-spin prograde flows; bump it
     up for low spin (Schwarzschild ISCO is at 6 r_g).
+
+    ``order`` is the warp's volume-sampling order: 1 (trilinear, default)
+    or 3 (cubic B-spline). Trilinear sampling blurs the in-between frames
+    slightly while frames that land on a dump stay sharp, which at
+    several frames per dump shows as a brightness pulse and a "swell" of
+    thin features at the dump cadence. Order 3 removes that at roughly
+    6x the sampling cost per frame plus one prefilter per dump.
     """
 
     method: str  # "linear" or "warp"
     v_max_c: float
     linear_blend_below_rg: float | None
+    order: int = 1
 
 
 @dataclass(frozen=True)
@@ -300,10 +308,14 @@ def load_run_config(path: Path) -> RunConfig:
         lin_below = float(lin_below_raw)
         if lin_below < 0:
             raise ValueError("interp.linear_blend_below_rg must be >= 0")
+    order = int(interp_raw.get("order", 1))
+    if order not in (1, 3):
+        raise ValueError(f"interp.order must be 1 (trilinear) or 3 (cubic) (got {order})")
     interp_cfg = InterpConfig(
         method=method,
         v_max_c=float(interp_raw.get("v_max_c", 0.95)),
         linear_blend_below_rg=lin_below,
+        order=order,
     )
 
     perf_raw = raw.get("perf", {})

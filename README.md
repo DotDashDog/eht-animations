@@ -91,6 +91,11 @@ uv run eht-anim render-single \
   smooth playback when zooming inside ~5 r_g where the dump cadence
   undersamples the dynamical timescale. The warp adds a (3, n, n, n)
   velocity volume per source dump.
+- `[interp].order = 3` switches the warp from trilinear to cubic
+  B-spline sampling. Trilinear sampling slightly blurs every in-between
+  frame while the frames on a dump stay sharp, which at high
+  `frames_per_dump` reads as a brightness pulse at the dump cadence.
+  Cubic sampling removes it for ~6x the per-frame sampling time.
 
 ## Repository layout
 
