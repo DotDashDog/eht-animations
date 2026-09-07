@@ -11,7 +11,7 @@ enabled = true
 dest_dir = "data/MAD_a+0.94"
 
 [resample]
-n = 128
+n = 200
 r_max = 10.0
 block = 8
 # On-disk cache. Re-runs at the same n / r_max / block skip resampling.
