@@ -210,7 +210,12 @@ def target_times(
     step = float(duration_M) / (dumps - 1)
     if native_cadence_M > 0:
         step = max(native_cadence_M, round(step / native_cadence_M) * native_cadence_M)
-    count = int(np.floor(float(duration_M) / step + 1e-9)) + 1
+    # Dump timestamps carry ~1e-3 relative noise (e.g. t = 25005.0049 for the
+    # nominal 25005 M), which leaks into the inferred native cadence. A 1%
+    # slack keeps that noise from dropping the last target; it cannot add a
+    # spurious one, since a target that close to the window end resolves to
+    # the same nearest dump.
+    count = int(np.floor(float(duration_M) / step + 0.01)) + 1
     return start_M + step * np.arange(count)
 
 
