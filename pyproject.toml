@@ -9,16 +9,12 @@ dependencies = [
   "scipy>=1.13",
   "h5py>=3.11",
   "requests>=2.32",
-  "tqdm>=4.66",
   "rich>=13.9",
   "typer>=0.12",
   "matplotlib>=3.9",
   "pyvista>=0.44",
   "vtk>=9.3",
-  "imageio>=2.35",
-  "imageio-ffmpeg>=0.5",
   "ffmpeg-python>=0.2",
-  "yt>=4.4",
   "pyharm @ git+https://github.com/AFD-Illinois/pyharm.git",
 ]
 

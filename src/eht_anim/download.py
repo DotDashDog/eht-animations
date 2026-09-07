@@ -2,21 +2,18 @@ from __future__ import annotations
 
 import concurrent.futures
 import json
-import math
 import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable
 from urllib.parse import urlencode
 
+import numpy as np
 import requests
-from rich.console import Console
-from tqdm import tqdm
+from rich.progress import BarColumn, MofNCompleteColumn, Progress, TextColumn, TimeRemainingColumn
 
 from .config import FETCH_FILES_ENDPOINT, ModelSpec, ensure_dir
 
-
-console = Console()
 
 
 @dataclass(frozen=True)
@@ -77,13 +74,8 @@ def infer_idx_time_anchor(
     return IdxTimeAnchor(idx0=i1, t0=float(t1), cadence_per_idx=float(cadence))
 
 
-def _normalize_spin_for_query(spin: str) -> str:
-    # The portal expects + to be urlencoded; we let urlencode handle it.
-    return spin
-
-
 def list_remote_files(model: ModelSpec) -> list[RemoteFile]:
-    params = {"flux": model.flux, "spin": _normalize_spin_for_query(model.spin)}
+    params = {"flux": model.flux, "spin": model.spin}  # urlencode handles the "+"
     url = f"{FETCH_FILES_ENDPOINT}?{urlencode(params)}"
     r = requests.get(url, timeout=60)
     r.raise_for_status()
@@ -101,25 +93,26 @@ def list_remote_files(model: ModelSpec) -> list[RemoteFile]:
     return out
 
 
-def _download_one(remote: RemoteFile, dest: Path, *, chunk_mb: int = 8) -> Path:
+def _download_one(remote: RemoteFile, dest: Path, *, chunk_mb: int = 8, resume: bool = True) -> Path:
     dest_tmp = dest.with_suffix(dest.suffix + ".part")
     ensure_dir(dest.parent)
+    if not resume:
+        dest_tmp.unlink(missing_ok=True)
 
     existing = dest_tmp.stat().st_size if dest_tmp.exists() else 0
-    headers = {}
-    if existing > 0:
-        headers["Range"] = f"bytes={existing}-"
+    headers = {"Range": f"bytes={existing}-"} if existing > 0 else {}
+    r = requests.get(remote.url, stream=True, headers=headers, timeout=300)
+    if existing > 0 and r.status_code != 206:
+        # The server ignored the Range header (200) or the partial file is
+        # unusable, e.g. already complete (416): discard it and start over.
+        r.close()
+        dest_tmp.unlink(missing_ok=True)
+        existing = 0
+        r = requests.get(remote.url, stream=True, timeout=300)
 
-    with requests.get(remote.url, stream=True, headers=headers, timeout=300) as r:
-        # Some servers ignore Range. If so, restart.
-        if existing > 0 and r.status_code == 200:
-            existing = 0
-            if dest_tmp.exists():
-                dest_tmp.unlink()
+    with r:
         r.raise_for_status()
-
-        mode = "ab" if existing > 0 else "wb"
-        with open(dest_tmp, mode) as f:
+        with open(dest_tmp, "ab" if existing > 0 else "wb") as f:
             for chunk in r.iter_content(chunk_size=chunk_mb * 1024 * 1024):
                 if chunk:
                     f.write(chunk)
@@ -150,10 +143,20 @@ def download_files(
         return []
 
     results: list[Path] = []
-    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as ex:
-        futures = [ex.submit(_download_one, rf, dest) for rf, dest in todo]
-        for fut in tqdm(concurrent.futures.as_completed(futures), total=len(futures), desc="Downloading"):
+    columns = (
+        TextColumn("[progress.description]{task.description}"),
+        BarColumn(),
+        MofNCompleteColumn(),
+        TimeRemainingColumn(),
+    )
+    with Progress(*columns) as progress, concurrent.futures.ThreadPoolExecutor(
+        max_workers=max_workers
+    ) as ex:
+        task = progress.add_task("Downloading", total=len(todo))
+        futures = [ex.submit(_download_one, rf, dest, resume=not overwrite) for rf, dest in todo]
+        for fut in concurrent.futures.as_completed(futures):
             results.append(fut.result())
+            progress.advance(task)
     return results
 
 
@@ -188,6 +191,40 @@ class WindowDownloadPlan:
     window_end_M: float
 
 
+def target_times(
+    start_M: float, duration_M: float, dumps: int, native_cadence_M: float
+) -> np.ndarray:
+    """Uniformly spaced simulation times for the source dumps of a window.
+
+    ``dumps`` sets the requested cadence ``duration_M / (dumps - 1)``. That
+    is rounded to a multiple of the archive's native cadence (and never
+    below it), because uniform spacing matters more for smooth playback
+    than the exact count: picking the nearest existing dump to targets at
+    a non-multiple cadence would alternate between two spacings. The
+    number of targets therefore follows from the snapped cadence and can
+    differ from ``dumps`` by one. Targets never exceed the window.
+    """
+    start_M = float(start_M)
+    if dumps <= 1 or duration_M <= 0:
+        return np.asarray([start_M])
+    step = float(duration_M) / (dumps - 1)
+    if native_cadence_M > 0:
+        step = max(native_cadence_M, round(step / native_cadence_M) * native_cadence_M)
+    count = int(np.floor(float(duration_M) / step + 1e-9)) + 1
+    return start_M + step * np.arange(count)
+
+
+def pick_nearest_times(times: np.ndarray, targets: np.ndarray) -> list[int]:
+    """Index into ``times`` of the entry nearest each target, deduplicated
+    and sorted. Both the download planner and the run stage select dumps
+    this way, so they agree on the same set regardless of what else
+    happens to be on disk."""
+    times = np.asarray(times, dtype=np.float64)
+    if times.size == 0:
+        return []
+    return sorted({int(np.argmin(np.abs(times - float(t)))) for t in targets})
+
+
 def plan_window_downloads(
     remotes: list[RemoteFile],
     *,
@@ -198,11 +235,10 @@ def plan_window_downloads(
     dumps: int,
 ) -> WindowDownloadPlan:
     """Plan which dumps to download to cover ``[start_M, start_M+duration_M]``
-    at a cadence implied by ``dumps``.
-
-    The cadence is clipped to the archive's native cadence (we cannot
-    fetch dumps that don't exist). Already-present files are removed from
-    the download list.
+    with about ``dumps`` evenly spaced source dumps (see
+    :func:`target_times` for how the cadence is snapped to the archive's).
+    Each target time maps to the nearest archive dump via ``anchor``.
+    Already-present files are removed from the download list.
     """
     if dumps < 1:
         raise ValueError("dumps must be >= 1")
@@ -220,37 +256,23 @@ def plan_window_downloads(
             window_end_M=end_M,
         )
 
-    archive_idx_min = min(by_idx)
-    archive_idx_max = max(by_idx)
+    idx_sorted = sorted(by_idx)
+    idx_times = np.asarray([anchor.time_for(i) for i in idx_sorted])
+    targets = target_times(start_M, duration_M, dumps, anchor.cadence_per_idx)
+    picked = [idx_sorted[k] for k in pick_nearest_times(idx_times, targets)]
 
-    idx_lo = max(archive_idx_min, anchor.idx_for(start_M))
-    idx_hi = min(archive_idx_max, anchor.idx_for(end_M))
-    if idx_hi < idx_lo:
-        idx_hi = idx_lo
-
-    requested_cadence = duration_M / max(1, dumps - 1) if dumps > 1 else duration_M
-    if dumps == 1:
-        idx_step = 1
+    requested_cadence = duration_M / (dumps - 1) if dumps > 1 else duration_M
+    if len(picked) > 1:
+        effective_cadence = float(np.median(np.diff([anchor.time_for(i) for i in picked])))
     else:
-        idx_step = max(1, int(round((idx_hi - idx_lo) / (dumps - 1))))
-    effective_cadence = idx_step * anchor.cadence_per_idx
+        effective_cadence = float(anchor.cadence_per_idx)
 
-    picked = list(range(idx_lo, idx_hi + 1, idx_step))
-    if picked and picked[-1] != idx_hi:
-        picked.append(idx_hi)
-    # Filter to indices that actually exist on the server, dedup, sort.
-    picked = sorted({i for i in picked if i in by_idx})
-
-    to_download: list[RemoteFile] = []
-    for i in picked:
-        rf = by_idx[i]
-        if not (local_dir / rf.name).exists():
-            to_download.append(rf)
+    to_download = [by_idx[i] for i in picked if not (local_dir / by_idx[i].name).exists()]
 
     return WindowDownloadPlan(
         picked_indices=picked,
         to_download=to_download,
-        effective_cadence_M=float(effective_cadence),
+        effective_cadence_M=effective_cadence,
         requested_cadence_M=float(requested_cadence),
         native_cadence_M=float(anchor.cadence_per_idx),
         window_start_M=float(start_M),

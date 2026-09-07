@@ -27,11 +27,6 @@ def get_field(d: Dump, key: str) -> np.ndarray:
     return np.asarray(arr)
 
 
-def get_dump_time(d: Dump) -> float:
-    """Return the simulation time (in M) of this dump."""
-    return float(d.fd["t"])
-
-
 def read_dump_time(path: Path) -> float:
     """Read just the simulation time (in M) from an iharm3d dump file.
 
@@ -123,22 +118,40 @@ def get_cartesian_3velocity(d: Dump, *, v_max_c: float = 0.95) -> np.ndarray:
     return np.stack([vx * scale, vy * scale, vz * scale], axis=0)
 
 
-def get_spherical_axes(d: Dump) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """
-    Return 1D arrays (r, theta, phi) suitable for scipy RegularGridInterpolator.
+def get_grid_axes(d: Dump) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return the native grid axes needed to locate a point in the dump.
 
-    pyharm typically provides r/th/phi as 3D arrays on the grid; we reduce to 1D
-    by slicing along the appropriate axes.
+    Returns ``(r1, th2d, ph1)``:
+
+    - ``r1``   shape ``(n1,)``      radius of each radial shell,
+    - ``th2d`` shape ``(n1, n2)``   polar angle of each cell, per shell,
+    - ``ph1``  shape ``(n3,)``      azimuth of each cell (cell centers).
+
+    The θ axis is deliberately 2D. The Illinois library dumps use FMKS
+    ("funky" modified Kerr-Schild) coordinates, in which θ depends on both
+    native coordinates ``x1`` and ``x2``: cells are pushed away from the
+    polar axis close to the horizon and relax toward the plain MKS
+    distribution at large radius. On the MAD a=+0.94 grid the same cell
+    index sits at θ ≈ 50° at the inner edge but ≈ 26° far out, and the
+    polar cutoff shrinks from ≈ 5.5° to ≈ 1.3°. A single 1D θ axis (taken
+    from any one shell) is therefore wrong everywhere else, which
+    visibly distorts the jet funnel. ``r`` depends on ``x1`` only and
+    ``φ`` on ``x3`` only, so those stay 1D.
     """
     g = d.fd.grid
     r3 = np.asarray(g["r"])
     th3 = np.asarray(g["th"])
     ph3 = np.asarray(g["phi"])
 
-    # Common convention: r varies along axis 0, th along axis 1, phi along axis 2.
-    # Some grids store singleton dims (e.g. r: (Nr, Nth, 1)), so we slice robustly.
-    r1 = r3[:, 0, 0]
-    th1 = th3[0, :, 0]
-    ph1 = ph3[0, 0, :]
-    return r1, th1, ph1
+    r1 = np.ascontiguousarray(r3[:, 0, 0], dtype=np.float64)
+    th2d = np.ascontiguousarray(th3[:, :, 0], dtype=np.float64)
+    ph1 = np.ascontiguousarray(ph3[0, 0, :], dtype=np.float64)
 
+    # Cheap sanity checks on the separability assumptions above.
+    if not np.allclose(r3[:, :, 0], r1[:, None]):
+        raise ValueError("grid radius varies with x2; resampler assumes r = r(x1)")
+    if th3.shape[2] > 1 and not np.allclose(th3, th2d[:, :, None]):
+        raise ValueError("grid θ varies with x3; resampler assumes θ = θ(x1, x2)")
+    if not np.all(np.diff(th2d, axis=1) > 0):
+        raise ValueError("grid θ must increase monotonically along x2 in every shell")
+    return r1, th2d, ph1

@@ -1,31 +1,25 @@
 """Profile the per-stage cost of the pipeline against real data.
 
-Drops a few synthetic perf numbers so we can sanity-check the optimizations.
-Not a unit test: just runs each stage in isolation, prints timings.
+Not a unit test: runs each stage in isolation and prints timings so the
+optimizations can be sanity-checked. Run from the repository root with
+dumps present in ``data/MAD_a+0.94``.
 """
 
 from __future__ import annotations
 
 import shutil
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-import numpy as np
-
-from eht_anim.cache import load_or_compute
-from eht_anim.cli import (
-    WarpHelper,
-    _interp_volumes,
-    _resample_channel,
-    _resample_velocity,
-    _to_render_space,
-    _warp_interp_volumes,
-)
 from eht_anim.io import open_dump
+from eht_anim.pipeline import resample_channel, resample_velocity, to_render_space
 from eht_anim.resample import CartGridSpec
-from eht_anim.run_config import ChannelConfig
+from eht_anim.run_config import ChannelConfig, ModelConfig
+from eht_anim.warp import WarpHelper, linear_blend, warp_blend, warp_blend_many
 
 DATA_DIR = Path("data/MAD_a+0.94")
+MODEL = ModelConfig(flux="MAD", spin="+0.94")
 N_DUMPS = 5
 GRID_N = 200
 GRID_RMAX = 10.0
@@ -34,9 +28,9 @@ CACHE_DIR = Path("cache/bench_pipeline")
 
 def _print(name: str, t: float, *, n: int = 1) -> None:
     if n > 1:
-        print(f"  {name:<35s}  {t * 1000 / n:7.1f} ms/op  (n={n}, total={t:.2f}s)")
+        print(f"  {name:<40s}  {t * 1000 / n:7.1f} ms/op  (n={n}, total={t:.2f}s)")
     else:
-        print(f"  {name:<35s}  {t:7.3f} s")
+        print(f"  {name:<40s}  {t:7.3f} s")
 
 
 def main() -> None:
@@ -45,12 +39,13 @@ def main() -> None:
         print(f"Need at least {N_DUMPS} dumps in {DATA_DIR}, only found {len(paths)}.")
         return
 
-    grid = CartGridSpec(n=GRID_N, r_max=GRID_RMAX, block=8)
+    grid = CartGridSpec(n=GRID_N, r_max=GRID_RMAX)
     disk_cfg = ChannelConfig(
         field="rho", log10=True, invert=False, fill_value=0.0,
         cmap="inferno", clim=(-1.3, 1.0),
         opacity=[0.0, 0.0, 0.02, 0.05, 0.10, 0.16, 0.24, 0.34, 0.45, 0.55],
     )
+    kw = dict(cache_dir=CACHE_DIR, model=MODEL)
 
     print(f"\n=== Benchmark pipeline (grid n={GRID_N}, {N_DUMPS} dumps) ===\n")
 
@@ -62,8 +57,7 @@ def main() -> None:
     t0 = time.perf_counter()
     disk_vols = []
     for p in paths:
-        d = open_dump(p)
-        vol, _ = _resample_channel(d, disk_cfg, grid, cache_dir=CACHE_DIR)
+        vol, _ = resample_channel(open_dump(p), disk_cfg, grid, **kw)
         disk_vols.append(vol)
     cold = time.perf_counter() - t0
     _print(f"Resample disk x{N_DUMPS} (cold)", cold)
@@ -71,19 +65,17 @@ def main() -> None:
     # --- Resample, warm cache ---
     t0 = time.perf_counter()
     for p in paths:
-        d = open_dump(p)
-        vol, hit = _resample_channel(d, disk_cfg, grid, cache_dir=CACHE_DIR)
+        _vol, hit = resample_channel(open_dump(p), disk_cfg, grid, **kw)
         assert hit
     warm = time.perf_counter() - t0
     _print(f"Resample disk x{N_DUMPS} (cached)", warm)
-    print(f"  -> cache speedup: {cold/warm:.1f}x")
+    print(f"  -> cache speedup: {cold / warm:.1f}x")
 
     # --- Velocity resample (cold) ---
     t0 = time.perf_counter()
     vel_vols = []
     for p in paths:
-        d = open_dump(p)
-        vol, _ = _resample_velocity(d, grid, 0.95, cache_dir=CACHE_DIR)
+        vol, _ = resample_velocity(open_dump(p), grid, 0.95, **kw)
         vel_vols.append(vol)
     cold_v = time.perf_counter() - t0
     _print(f"Resample velocity x{N_DUMPS} (cold)", cold_v)
@@ -92,57 +84,62 @@ def main() -> None:
     cache_thr = Path("cache/bench_pipeline_thr")
     if cache_thr.exists():
         shutil.rmtree(cache_thr)
-    from concurrent.futures import ThreadPoolExecutor
+    kw_thr = dict(cache_dir=cache_thr, model=MODEL)
 
     def _resample_dump(p: Path):
         d = open_dump(p)
-        rho, _ = _resample_channel(d, disk_cfg, grid, cache_dir=cache_thr)
-        vel, _ = _resample_velocity(d, grid, 0.95, cache_dir=cache_thr)
+        rho, _ = resample_channel(d, disk_cfg, grid, **kw_thr)
+        vel, _ = resample_velocity(d, grid, 0.95, **kw_thr)
         return rho, vel
 
     t0 = time.perf_counter()
     with ThreadPoolExecutor(max_workers=4) as ex:
-        out_thr = list(ex.map(_resample_dump, paths))
+        list(ex.map(_resample_dump, paths))
     par_cold = time.perf_counter() - t0
     _print(f"Resample disk+vel x{N_DUMPS} (4 thr)", par_cold)
-    print(f"  -> thread speedup vs serial (disk+vel): "
-          f"{(cold + cold_v) / par_cold:.2f}x")
+    print(f"  -> thread speedup vs serial (disk+vel): {(cold + cold_v) / par_cold:.2f}x")
 
     # --- Per-frame interp (linear) ---
     a, b = disk_vols[0], disk_vols[1]
     n_iter = 20
     t0 = time.perf_counter()
     for _ in range(n_iter):
-        _ = _interp_volumes(a, b, 0.5)
+        _ = linear_blend(a, b, 0.5)
     _print("Linear blend (linear-space)", time.perf_counter() - t0, n=n_iter)
 
-    out_lin = _interp_volumes(a, b, 0.5)
-    out_render = _to_render_space(out_lin, disk_cfg)
+    out_render = to_render_space(linear_blend(a, b, 0.5), disk_cfg)
     print(f"  blended log10 stats: min={out_render.min():.2f} mean="
           f"{out_render.mean():.2f} max={out_render.max():.2f}")
 
     # --- Per-frame interp (warp) ---
-    helper_serial = WarpHelper(grid.n, grid.r_max, n_workers=1)
-    helper_par = WarpHelper(grid.n, grid.r_max, n_workers=4)
+    helper_serial = WarpHelper(grid.n, grid.r_max, r_horizon=1.34, linear_below_rg=2.34, n_workers=1)
+    helper_par = WarpHelper(grid.n, grid.r_max, r_horizon=1.34, linear_below_rg=2.34, n_workers=4)
     va, vb = vel_vols[0], vel_vols[1]
 
     # Warmup
-    _warp_interp_volumes(a, b, va, vb, 0.5, 5.0, helper=helper_serial)
-    _warp_interp_volumes(a, b, va, vb, 0.5, 5.0, helper=helper_par)
+    warp_blend(a, b, va, vb, 0.5, 5.0, helper=helper_serial)
+    warp_blend(a, b, va, vb, 0.5, 5.0, helper=helper_par)
 
     n_iter = 5
     t0 = time.perf_counter()
     for _ in range(n_iter):
-        _ = _warp_interp_volumes(a, b, va, vb, 0.5, 5.0, helper=helper_serial)
+        _ = warp_blend(a, b, va, vb, 0.5, 5.0, helper=helper_serial)
     serial_warp = time.perf_counter() - t0
-    _print("Warp blend (1 worker)", serial_warp, n=n_iter)
+    _print("Warp blend, 1 channel (1 worker)", serial_warp, n=n_iter)
 
     t0 = time.perf_counter()
     for _ in range(n_iter):
-        _ = _warp_interp_volumes(a, b, va, vb, 0.5, 5.0, helper=helper_par)
+        _ = warp_blend(a, b, va, vb, 0.5, 5.0, helper=helper_par)
     par_warp = time.perf_counter() - t0
-    _print("Warp blend (4 workers)", par_warp, n=n_iter)
-    print(f"  -> warp thread speedup: {serial_warp/par_warp:.2f}x")
+    _print("Warp blend, 1 channel (4 workers)", par_warp, n=n_iter)
+    print(f"  -> warp thread speedup: {serial_warp / par_warp:.2f}x")
+
+    t0 = time.perf_counter()
+    for _ in range(n_iter):
+        _ = warp_blend_many([(a, b), (a, b)], va, vb, 0.5, 5.0, helper=helper_par)
+    two = time.perf_counter() - t0
+    _print("Warp blend, 2 channels shared coords", two, n=n_iter)
+    print(f"  -> per extra channel: {(two - par_warp) * 1000 / n_iter:.0f} ms")
 
     helper_serial.close()
     helper_par.close()

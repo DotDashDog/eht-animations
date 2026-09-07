@@ -83,93 +83,26 @@ class Channel:
     preset: TransferPreset
 
 
-def _add_channel(pl, ch: Channel, grid: CartGridSpec, render: RenderSpec) -> None:
-    import pyvista as pv
-
-    spacing = (2.0 * grid.r_max) / (grid.n - 1)
-    img = pv.ImageData(
-        dimensions=ch.volume.shape,
-        spacing=(spacing, spacing, spacing),
-        origin=(-grid.r_max, -grid.r_max, -grid.r_max),
-    )
-    img.point_data[ch.name] = ch.volume.ravel(order="F")
-
-    clim = ch.preset.clim if ch.preset.clim is not None else auto_clim(ch.volume)
-
-    pl.add_volume(
-        img,
-        scalars=ch.name,
-        cmap=ch.preset.cmap,
-        opacity=ch.preset.opacity,
-        clim=clim,
-        shade=render.shade,
-        opacity_unit_distance=render.opacity_unit_distance,
-        ambient=render.ambient,
-        diffuse=render.diffuse,
-        specular=render.specular,
-        show_scalar_bar=False,
-    )
-
-
 def render_channels_pyvista(
     channels: Sequence[Channel],
     out_path: Path,
     *,
     grid: CartGridSpec,
-    render: RenderSpec = RenderSpec(),
+    render: RenderSpec | None = None,
 ) -> Path:
+    """Composite one or more scalar volumes into a single off-screen frame.
+
+    Each channel has its own colormap, clim, and opacity profile, so
+    different physical fields can occupy different regions of the *same*
+    aesthetic palette (e.g. disk in the mid-tones, jet in the highlights).
+    Camera and lighting are shared. One-shot wrapper around
+    :class:`FrameRenderer`.
     """
-    Composite one or more scalar volumes in a single off-screen PyVista scene.
-
-    Each channel has its own colormap, clim, and opacity profile, so different
-    physical fields can occupy different regions of the *same* aesthetic palette
-    (e.g. disk in the mid-tones, jet in the highlights). Camera and lighting
-    are shared across channels.
-    """
-    import pyvista as pv
-
-    _silence_vtk_warnings()
-
     if not channels:
         raise ValueError("render_channels_pyvista needs at least one channel")
-
-    shapes = {tuple(ch.volume.shape) for ch in channels}
-    if len(shapes) != 1:
-        raise ValueError(f"All channel volumes must share a shape; got {shapes!r}")
-
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-
-    pl = pv.Plotter(off_screen=True, window_size=render.img_size)
-    pl.set_background(render.background)
-
-    for ch in channels:
-        _add_channel(pl, ch, grid, render)
-
-    pl.camera_position = "yz"
-    pl.camera.azimuth = render.azimuth_deg
-    pl.camera.elevation = render.elevation_deg
-    pl.camera.zoom(render.zoom)
-
-    pl.show(screenshot=str(out_path), auto_close=True)
-    return out_path
-
-
-def render_volume_pyvista(
-    vol: np.ndarray,
-    out_path: Path,
-    *,
-    grid: CartGridSpec,
-    preset: TransferPreset,
-    render: RenderSpec = RenderSpec(),
-    scalar_name: str = "field",
-) -> Path:
-    """Convenience single-channel wrapper around `render_channels_pyvista`."""
-    return render_channels_pyvista(
-        [Channel(name=scalar_name, volume=vol, preset=preset)],
-        out_path,
-        grid=grid,
-        render=render,
-    )
+    specs = [(ch.name, ch.preset) for ch in channels]
+    with FrameRenderer(specs, grid=grid, render=render) as fr:
+        return fr.render(channels, out_path)
 
 
 class FrameRenderer:
@@ -196,11 +129,11 @@ class FrameRenderer:
         channel_specs: Sequence[tuple[str, TransferPreset]],
         *,
         grid: CartGridSpec,
-        render: RenderSpec = RenderSpec(),
+        render: RenderSpec | None = None,
     ) -> None:
         if not channel_specs:
             raise ValueError("FrameRenderer needs at least one channel spec")
-        self._render = render
+        self._render = render if render is not None else RenderSpec()
         self._grid = grid
         self._channel_specs = list(channel_specs)
         self._channel_names = [name for name, _ in channel_specs]
