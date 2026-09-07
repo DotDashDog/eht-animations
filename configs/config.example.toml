@@ -38,7 +38,8 @@ n = 128
 # disk room to breathe with very little material at the box edges.
 r_max = 30.0
 
-# Resample x-slab thickness for memory control.
+# x-slab thickness used while building the resample lookup (memory
+# control only; does not affect the output).
 block = 8
 
 # On-disk cache for resampled volumes. The Cartesian resample step is the
@@ -50,6 +51,11 @@ block = 8
 # Cache files are tagged with the dump's mtime + size, so re-saved dumps
 # automatically force recompute. To force a full recompute manually,
 # delete the cache directory.
+#
+# The cache also bounds memory: with it enabled only the two source dumps
+# bracketing the current frame are held in RAM, everything else is
+# re-read from disk as the sequence advances. Without it every source
+# dump stays resident for the whole run.
 #
 # Set to "" or omit to disable. Default: "cache/resample".
 cache_dir = "cache/resample"
@@ -136,8 +142,11 @@ specular = 0.1
 [sequence]
 # Time-based animation window. The video covers `duration_M` of simulation
 # time (in code units M = GM/c^3 ≈ 20 s for Sgr A*) starting at `start_M`.
-# Source dumps are picked evenly by index from the dumps that fall in that
-# window, then voxel-interpolated at uniform Δt_M intervals across the span.
+# `dumps` sets the source-dump cadence, duration_M / (dumps - 1), rounded to
+# a multiple of the archive's native cadence (5 M for the Illinois v3
+# library) so the spacing stays uniform; the local dumps nearest to the
+# resulting target times are used, so the count can differ from `dumps` by
+# one. Frames are then voxel-interpolated at uniform Δt_M intervals.
 #
 # Pick `duration_M` so the visible motion fits the timescale you care about
 # (orbital period at r ≈ 6 r_g is ~92 M for a non-spinning BH).
@@ -148,8 +157,9 @@ duration_M = 500.0
 # epoch (e.g. an interesting flare).
 # start_M = 25000.0
 
-# Number of source dumps to load and interpolate between within the window.
-# Effective dump cadence ≈ duration_M / (dumps - 1). Pick this small enough
+# Approximate number of source dumps to load and interpolate between within
+# the window. Effective dump cadence ≈ duration_M / (dumps - 1), snapped to
+# a multiple of the archive cadence (see above). Pick this small enough
 # that the cadence stays at or below the dynamical timescale of the inner
 # region you're zooming into, otherwise interpolation between widely
 # separated snapshots looks unphysical (smeared).
@@ -161,8 +171,9 @@ duration_M = 500.0
 dumps = 50
 
 # Output frames per source-dump interval. Total frames = (dumps - 1) *
-# frames_per_dump. Higher gives smoother playback but smaller per-frame
-# differences. 4–8 is a good range.
+# frames_per_dump + 1, so every source dump lands exactly on a frame.
+# Higher gives smoother playback but smaller per-frame differences. 4–8
+# is a good range.
 frames_per_dump = 6
 
 # mp4 frame rate. Wall-clock duration of the video = total_frames / fps,
@@ -187,9 +198,10 @@ mp4_path = "out/loop_from_config.mp4"
 #            field (derived from ucon_base via the proper BL->Cartesian
 #            Jacobian). Bright features follow the fluid, removing the
 #            per-segment dimming and the "smeared arc" look near the
-#            horizon. Costs ~4× the per-dump RAM (we keep a (3, n, n, n)
-#            velocity volume per source dump) and a small hit per frame
-#            (~2 trilinear samples × n^3). Recommended for zoomed/slow runs.
+#            horizon. Adds a (3, n, n, n) velocity volume per source
+#            dump (~4x the per-dump footprint; only two dumps are resident
+#            at a time when the resample cache is on) and a few trilinear
+#            samples per frame. Recommended for zoomed/slow runs.
 method = "linear"
 
 # Magnitude cap on |v| (in c). The 3-velocity from ucon_base can approach
@@ -222,9 +234,10 @@ v_max_c = 0.95
 #      computing the Cartesian volume). SciPy's RegularGridInterpolator
 #      and the NumPy ops in the resample chunked loop release the GIL,
 #      so threads give real wall-clock speedup.
-#   2. Intra-call advect inside `WarpHelper`. The (n,n,n) trilinear
-#      sample is partitioned along z and run on a shared pool. SciPy's
-#      `map_coordinates` releases the GIL during the C kernel.
+#   2. The warp sampler. Each (n,n,n) trilinear sample is split into
+#      x-slabs on a shared pool; SciPy's `map_coordinates` releases the
+#      GIL during the C kernel. Frame k+1 is also interpolated while
+#      frame k renders on the GPU.
 #
 # The two stages don't overlap (resample completes before any frame
 # rendering begins), so a single worker count covers both. Default is

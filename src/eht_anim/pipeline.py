@@ -43,7 +43,9 @@ from .download import (
     infer_idx_time_anchor,
     list_remote_files,
     parse_dump_index,
+    pick_nearest_times,
     plan_window_downloads,
+    target_times,
     write_manifest,
 )
 from .io import Dump, get_cartesian_3velocity, list_dumps_with_times, open_dump
@@ -357,7 +359,6 @@ def ensure_dumps(cfg: RunConfig, model: ModelSpec, console: Console) -> None:
             f"({len(plan.picked_indices)} total picked, "
             f"{len(plan.picked_indices) - len(plan.to_download)} already local)..."
         )
-        write_manifest(dumps_dir, model, plan.to_download)
         download_files(
             plan.to_download,
             dumps_dir,
@@ -370,6 +371,8 @@ def ensure_dumps(cfg: RunConfig, model: ModelSpec, console: Console) -> None:
             f"All {len(plan.picked_indices)} dumps already present for window {window} "
             f"at Δt = {plan.effective_cadence_M:.2f} M."
         )
+    # The manifest describes what is on disk, not just this run's downloads.
+    write_manifest(dumps_dir, model, [rf for rf in remotes if (dumps_dir / rf.name).exists()])
 
 
 def select_source_dumps(
@@ -410,18 +413,21 @@ def select_source_dumps(
             f"(full archive: [{avail_t_min:.1f}, {avail_t_max:.1f}] M)."
         )
 
-    n_in_window = len(in_window)
-    requested = seq.dumps
-    if requested == 1 or n_in_window == 1:
-        picked_idxs = [0]
-    else:
-        idxs = np.linspace(0, n_in_window - 1, num=min(requested, n_in_window))
-        picked_idxs = list(dict.fromkeys(int(round(x)) for x in idxs))
+    # Nearest local dump to each uniformly spaced target time, at a cadence
+    # snapped to the archive's native one: the same rule the download
+    # planner uses, so leftover dumps from earlier runs at other cadences
+    # cannot skew the spacing. The native cadence comes from the dump
+    # indices (5 M per index for the v3 library), which is right even when
+    # only every other dump is present locally.
+    anchor = infer_idx_time_anchor(all_with_times)
+    native = anchor.cadence_per_idx if (anchor is not None and len(all_with_times) > 1) else 0.0
+    targets = target_times(start_M, seq.duration_M, seq.dumps, native)
+    picked_idxs = pick_nearest_times(np.asarray([t for _p, t in in_window]), targets)
     picked = [in_window[i] for i in picked_idxs]
-    if len(picked) < requested:
+    if len(picked) != seq.dumps:
         console.print(
-            f"[yellow]Note:[/yellow] requested {requested} dumps but only "
-            f"{len(picked)} unique dumps in window; proceeding with {len(picked)}."
+            f"[yellow]Note:[/yellow] using {len(picked)} source dumps "
+            f"(requested {seq.dumps}; cadence snapped to the archive's {native:.1f} M)."
         )
     return picked
 
@@ -433,7 +439,14 @@ def select_source_dumps(
 
 @dataclass(frozen=True)
 class FrameSchedule:
-    """Uniformly spaced frame times across ``[times[0], times[-1]]``."""
+    """Uniformly spaced frame times across ``[times[0], times[-1]]``.
+
+    With ``n_frames = (n_src - 1) * frames_per_dump + 1`` (see
+    :func:`frame_count`) and evenly spaced source dumps, frame
+    ``i * frames_per_dump`` falls exactly on dump ``i`` (``alpha = 0``),
+    so "frames per dump" means what it says and the un-interpolated
+    frames recur at a fixed period.
+    """
 
     times: np.ndarray  # source dump times (M), ascending
     n_frames: int
@@ -471,7 +484,9 @@ class FrameSchedule:
 
 
 def frame_count(n_src: int, frames_per_dump: int) -> int:
-    return max(1, (n_src - 1) * frames_per_dump)
+    """``frames_per_dump`` frames per source-dump interval, plus the final
+    dump itself."""
+    return max(1, (n_src - 1) * frames_per_dump + 1)
 
 
 # ---------------------------------------------------------------------------

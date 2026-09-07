@@ -122,11 +122,15 @@ class SequenceConfig:
 
     The video covers a window of simulation time of length ``duration_M``
     (in code units M = GM/c^3) starting at ``start_M`` (defaults to the
-    earliest available dump). ``dumps`` source snapshots are picked evenly
-    *by index* from the dumps that fall in that window, then voxel-
-    interpolated at uniform Δt_M intervals to produce the output frames.
+    earliest available dump). ``dumps`` sets the source-dump cadence,
+    ``duration_M / (dumps - 1)``, rounded to a multiple of the archive's
+    native cadence; the local dumps nearest to the resulting evenly
+    spaced target times are used (so the count can differ from ``dumps``
+    by one), then voxel-interpolated at uniform Δt_M intervals to produce
+    the output frames.
 
-    Total frames = max(1, (dumps - 1) * frames_per_dump). Wall-clock
+    Total frames = (dumps - 1) * frames_per_dump + 1, so with evenly
+    spaced dumps every source dump lands exactly on a frame. Wall-clock
     duration of the encoded mp4 = total_frames / fps. The simulation-time
     rate of the playback is therefore duration_M * fps / total_frames
     (M per second of video).
@@ -146,9 +150,9 @@ class PerfConfig:
     """Shared parallelism settings for compute-heavy stages.
 
     ``workers`` is used both for the across-dump resample pool and for
-    the per-call z-chunked advect pool inside :class:`WarpHelper`. The
-    two stages don't overlap in time, so it's safe to dedicate the same
-    core budget to both. Default: ``min(8, os.cpu_count())``.
+    the slab-parallel sampler inside :class:`~eht_anim.warp.WarpHelper`.
+    The two stages don't overlap in time, so it's safe to dedicate the
+    same core budget to both. Default: ``min(8, os.cpu_count())``.
 
     Set to ``1`` for fully serial execution (useful for debugging or
     when running alongside other heavy workloads)."""
